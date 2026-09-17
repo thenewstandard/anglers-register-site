@@ -489,6 +489,11 @@
   }
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}
     .fish:hover{transform:none}}
+#siteModal .m-close:focus-visible{outline:2px solid var(--oxblood);outline-offset:2px}
+#siteModal .sitesheet h3{font-size:22px;font-weight:700;letter-spacing:-.01em;margin:0}
+#siteModal .sitesheet .coord{font-size:11px;letter-spacing:.16em;text-transform:uppercase;
+  color:var(--pencil);margin-top:4px}
+#siteModal .sitemore{font-size:12px;font-style:italic;color:var(--pencil);margin:10px 0 0}
 </style>
 </head>
 <body>
@@ -594,6 +599,10 @@
 </div>
 
 <!-- MODAL -->
+<div class="scrim" id="siteScrim" onclick="if(event.target===this)closeSite()">
+  <div class="modal" id="siteModal" role="dialog" aria-modal="true" aria-label="Water"></div>
+</div>
+
 <div class="scrim" id="scrim" onclick="if(event.target===this)closeModal()">
   <div class="modal" id="modal" role="dialog" aria-modal="true"></div>
 </div>
@@ -620,6 +629,28 @@ var PENDING = [];         // media awaiting curation (family only)
 var MEDIA_BY_URL = {};    // public URL -> media id, so the lightbox can identify a fish
 
 function pub(p) { return p ? SB_URL + '/storage/v1/object/public/' + p : null; }
+
+// Postgres hands back timestamptz in UTC. Rendering that raw puts evening
+// sessions after midnight - a Big Wood trip at 21:34 MDT reads as 03:34 the
+// next day. Everything in this register happened in Idaho, so render there.
+var BOISE = null;
+try {
+  BOISE = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Boise', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+  });
+} catch (e) { BOISE = null; }
+
+function localStamp(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 19);
+  if (!BOISE) return String(iso).replace('T', ' ').slice(0, 19);
+  var g = {};
+  BOISE.formatToParts(d).forEach(function (x) { g[x.type] = x.value; });
+  var hh = g.hour === '24' ? '00' : g.hour;   // some engines emit 24 for midnight
+  return g.year + '-' + g.month + '-' + g.day + ' ' + hh + ':' + g.minute + ':' + g.second;
+}
 
 /* ---------- read ---------- */
 async function sbLoadAll() {
@@ -687,7 +718,7 @@ async function sbLoadAll() {
       id: s.id, name: s.name, lat: s.lat, lon: s.lon, inset: s.in_inset,
       entries: (s.entry_sites || []).map(function (x) { return x.entry_id; }),
       fixes: (s.site_fixes || []).map(function (f) {
-        return { lat: f.lat, lon: f.lon, t: (f.taken_at || '').replace('T', ' ').slice(0, 19) };
+        return { lat: f.lat, lon: f.lon, t: localStamp(f.taken_at) };
       })
     };
   });
@@ -1136,31 +1167,83 @@ function selectSite(id){
   if(!s) return;
   document.querySelectorAll('.mpin').forEach(function(el){ el.classList.remove('on'); });
   var pn=document.getElementById('pin-'+id); if(pn) pn.classList.add('on');
+
   var f=(s.fixes||[]).slice().sort(function(a,b){ return (a.t||'').localeCompare(b.t||''); });
   var days=[]; f.forEach(function(x){ var d=(x.t||'').substr(0,10); if(d && days.indexOf(d)===-1) days.push(d); });
+  // Light runs from first light to after dark, not in the order the plates
+  // happened to be sorted.
+  var LIGHT=['first light','morning','midday','afternoon','evening','after dark'];
   var tods=[]; f.forEach(function(x){ var v=tod(x.t); if(v && tods.indexOf(v)===-1) tods.push(v); });
+  tods.sort(function(a,b){ return LIGHT.indexOf(a)-LIGHT.indexOf(b); });
   var ph=sitePhotos(s);
   var fish={};
   siteEntries(s).forEach(function(e){ e.catches.forEach(function(c){ var sp=byId(c); if(sp) fish[sp.name]=1; }); });
   var names=Object.keys(fish);
+  var ents=siteEntries(s).slice().sort(function(a,b){ return (b.date||'').localeCompare(a.date||''); });
+
   var rows='';
   function row(k,v){ if(v) rows+='<div class="f"><span class="k">'+k+'</span><span class="v">'+v+'</span></div>'; }
-  row('Days afield', days.length? days.map(function(d){ return fmtDate(d.replace(/:/g,'-')); }).join('  \u00b7  ') : '\u2014');
-  row('Hours kept', f.length? fmtStamp(f[0].t).split(', ')[1]+' to '+fmtStamp(f[f.length-1].t).split(', ')[1] : '\u2014');
+  row('Days afield', days.length? days.map(function(d){ return fmtDate(d.replace(/:/g,'-')); }).join('  ·  ') : '—');
+  // fmtStamp returns "Jul 4, 2026, 18:42" and fmtDate already carries a comma,
+  // so the original split(', ')[1] picked the year - it read "2026 to 2026".
+  // The span that means anything here is earliest to latest time of DAY; taking
+  // the first and last fix chronologically runs backwards across several days.
+  function clock(t){ return (t||'').substr(11,5); }
+  var cl=f.map(function(x){ return clock(x.t); }).filter(Boolean).sort();
+  var first=cl[0]||'', last=cl[cl.length-1]||'';
+  row('Hours kept', first ? (first===last ? first : first+' to '+last) : '—');
   row('Light', tods.join(', '));
   row('Taken here', names.length? names.join(', ') : 'nothing entered');
   row('Plates', ph.length+' photographs');
-  var strip = ph.length ? '<div class="sitestrip">'+ph.slice(0,12).map(function(src){
-      var m = isVid(src) ? '<video src="'+src+'" muted playsinline preload="metadata"></video>'
-                         : '<img src="'+src+'" alt="">';
-      return '<button onclick="openLbBySrc(\''+String(ph.indexOf(src))+'\',\''+s.id+'\')">'+m+'</button>';
-    }).join('')+'</div>' : '';
-  document.getElementById('siteDetail').innerHTML =
-    '<div class="sitecard"><h3>'+esc(s.name)+'</h3>'
-    +'<div class="coord">'+s.lat.toFixed(4)+'\u00b0 N, '+Math.abs(s.lon).toFixed(4)+'\u00b0 W</div>'
-    +'<div class="sitefacts">'+rows+'</div>'+strip+'</div>';
+  if(ents.length){
+    row('Days entered', ents.map(function(e){
+      return fmtDate(e.date)+' — '+esc(e.title);
+    }).join('<br>'));
+  }
+
+  var strip='';
+  if(ph.length){
+    strip='<div class="sitestrip">'+ph.slice(0,12).map(function(src,n){
+      var m = isVid(src)
+        ? '<video src="'+src+'" muted playsinline preload="metadata"></video>'
+        : '<img src="'+src+'" loading="lazy" alt="">';
+      return '<button onclick="siteLb('+n+',\''+s.id+'\')">'+m+'</button>';
+    }).join('')+'</div>';
+    if(ph.length>12) strip+='<p class="sitemore">'+(ph.length-12)+' more in the gallery</p>';
+  }
+
+  document.getElementById('siteModal').innerHTML =
+    '<button class="m-close" aria-label="Close" onclick="closeSite()">&times;</button>'
+    + '<div class="sitesheet">'
+    +   '<h3>'+esc(s.name)+'</h3>'
+    +   '<div class="coord">'+s.lat.toFixed(4)+'° N, '+Math.abs(s.lon).toFixed(4)+'° W</div>'
+    +   '<div class="sitefacts">'+rows+'</div>'
+    +   strip
+    + '</div>';
+
+  document.getElementById('siteScrim').classList.add('on');
+  document.body.style.overflow='hidden';
+  var x=document.querySelector('#siteModal .m-close'); if(x) x.focus();
   renderSiteList();
 }
+
+// The lightbox sits above this sheet; close it so Escape and the arrows
+// act on the plates rather than on the water behind them.
+function siteLb(n,sid){
+  closeSite();
+  openLbBySrc(String(n), sid);
+}
+
+function closeSite(){
+  var sc=document.getElementById('siteScrim');
+  if(!sc || !sc.classList.contains('on')) return;
+  sc.classList.remove('on');
+  document.body.style.overflow='';
+  document.querySelectorAll('.mpin').forEach(function(el){ el.classList.remove('on'); });
+  var pn=curSite && document.getElementById('pin-'+curSite);
+  if(pn) pn.focus && pn.focus();
+}
+
 function openLbBySrc(idx,sid){
   var s=null; for(var i=0;i<SITES.length;i++) if(SITES[i].id===sid) s=SITES[i];
   if(!s) return;
@@ -1168,7 +1251,7 @@ function openLbBySrc(idx,sid){
   buildLB();
   for(var j=0;j<LB.length;j++){ if(LB[j].src===src){ openLb(j); return; } }
 }
-function renderMap(){ renderSiteList(); if(!curSite && SITES.length) selectSite(SITES[0].id); }
+function renderMap(){ renderSiteList(); }
 
 
 /* ---------- gallery + lightbox ---------- */
@@ -1367,6 +1450,12 @@ function readPhoto(file, cb){
   });
 }
 
+document.addEventListener('keydown',function(e){
+  if(e.key!=='Enter' && e.key!==' ') return;
+  var el=document.activeElement;
+  if(el && el.classList && el.classList.contains('mpin')){ e.preventDefault(); selectSite(el.id.replace('pin-','')); }
+});
+
 /* ---------- tabs ---------- */
 function showView(v){
   ['log','journal','gallery','map'].forEach(function(k){
@@ -1378,7 +1467,8 @@ function showView(v){
 }
 document.addEventListener('keydown',function(e){
   var lbOpen=document.getElementById('lb').classList.contains('on');
-  if(e.key==='Escape'){ if(lbOpen) closeLb(); else closeModal(); }
+  var siteOpen=document.getElementById('siteScrim').classList.contains('on');
+  if(e.key==='Escape'){ if(lbOpen) closeLb(); else if(siteOpen) closeSite(); else closeModal(); }
   if(lbOpen && e.key==='ArrowLeft') openLb(lbIdx-1);
   if(lbOpen && e.key==='ArrowRight') openLb(lbIdx+1);
 });
