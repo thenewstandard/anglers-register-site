@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="ar-locked ar-checking">
 <head>
+<meta name="robots" content="noindex,nofollow">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>The Angler's Register</title>
@@ -630,9 +631,68 @@ var sb = window.supabase.createClient(SB_URL, SB_ANON, {
 
 var ME = null;            // profile row when signed in, else null
 var PENDING = [];         // media awaiting curation (family only)
-var MEDIA_BY_URL = {};    // public URL -> media id, so the lightbox can identify a fish
+var MEDIA_BY_URL = {};    // signed link -> media id, so the lightbox can identify a fish
+var PENDING_READY = Promise.resolve();   // resolves when the queue's thumbnails have links
 
-function pub(p) { return p ? SB_URL + '/storage/v1/object/public/' + p : null; }
+/* ---------- the plates are private: signed links ----------
+   The media bucket is not public. Every photograph and clip is reached through
+   a signed link that only a signed-in family member can ask for. Links are
+   asked for in one batch, kept for a week in this browser, and reused, so the
+   address of a plate stays the same between visits and the browser can cache it.
+   storage_path values carry the bucket name ("media/full/..."); the storage API
+   wants the path inside the bucket. */
+var SIGN_TTL  = 7 * 24 * 3600;          // seconds a link lives
+var SIGN_KEEP = 'ar.signed.v1';
+var SIGNED = {};                        // storage_path -> { u: link, x: expiry ms }
+try { SIGNED = JSON.parse(localStorage.getItem(SIGN_KEEP) || '{}') || {}; } catch (e) { SIGNED = {}; }
+
+function pub(p) { var s = p && SIGNED[p]; return s ? s.u : null; }
+
+async function sbSign(paths) {
+  var now = Date.now(), need = [], seen = {};
+  (paths || []).forEach(function (p) {
+    if (!p || seen[p]) return;
+    seen[p] = 1;
+    var s = SIGNED[p];
+    if (!s || s.x - now < 24 * 3600 * 1000) need.push(p);   // absent, or in its last day
+  });
+  var jobs = [];
+  for (var i = 0; i < need.length; i += 200) {
+    jobs.push(sb.storage.from('media')
+      .createSignedUrls(need.slice(i, i + 200).map(function (p) { return p.replace(/^media\//, ''); }), SIGN_TTL));
+  }
+  var done = await Promise.all(jobs);
+  done.forEach(function (r) {
+    if (r.error) throw r.error;
+    (r.data || []).forEach(function (d) {
+      if (d && d.signedUrl && d.path) SIGNED['media/' + d.path] = { u: d.signedUrl, x: now + SIGN_TTL * 1000 };
+    });
+  });
+  Object.keys(SIGNED).forEach(function (k) { if (SIGNED[k].x <= now) delete SIGNED[k]; });
+  try { localStorage.setItem(SIGN_KEEP, JSON.stringify(SIGNED)); } catch (e) {}
+}
+
+/* ---------- the door ----------
+   The page starts locked (class on <html>, set in the markup). Nothing is
+   fetched until someone has signed in; the database would refuse it anyway. */
+function sbDoor(state) {            // 'open' | 'locked' | 'checking'
+  var c = document.documentElement.classList;
+  c.toggle('ar-locked',   state !== 'open');
+  c.toggle('ar-checking', state === 'checking');
+  if (state === 'locked') {
+    var f = function () { var i = document.getElementById('gatePass'); if (i) { try { i.focus(); } catch (e) {} } };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', f); else f();
+  }
+}
+// No stored session means there is nothing to check: show the password field
+// at once instead of a moment of "opening the register".
+try {
+  var hasToken = false;
+  for (var k = 0; k < localStorage.length; k++) {
+    if (/^sb-.*-auth-token$/.test(localStorage.key(k))) hasToken = true;
+  }
+  if (!hasToken) sbDoor('locked');
+} catch (e) { sbDoor('locked'); }
 
 // Postgres hands back timestamptz in UTC. Rendering that raw puts evening
 // sessions after midnight - a Big Wood trip at 21:34 MDT reads as 03:34 the
@@ -674,6 +734,18 @@ async function sbLoadAll() {
   var species    = q[1].data || [];
   var sites      = q[2].data || [];
 
+  // Links for every filed plate, in one request (none at all on a repeat visit).
+  var filedPaths = [], pendingPaths = [];
+  rawEntries.forEach(function (e) {
+    (e.media || []).forEach(function (m) {
+      if (m.review_state === 'filed') filedPaths.push(m.storage_path);
+      else if (m.review_state === 'pending') {
+        pendingPaths.push(m.thumb_path || m.poster_path || m.storage_path);
+      }
+    });
+  });
+  await sbSign(filedPaths);
+
   PENDING = [];
   MEDIA_BY_URL = {};
   var entries = rawEntries.map(function (e) {
@@ -682,11 +754,10 @@ async function sbLoadAll() {
       return (b.is_hero ? 1 : 0) - (a.is_hero ? 1 : 0) || (a.sort_order - b.sort_order);
     });
     (e.media || []).forEach(function (m) {
-      MEDIA_BY_URL[pub(m.storage_path)] = { id: m.id, kind: m.kind, entry_id: e.id, date: e.date };
       if (m.review_state === 'pending') {
         PENDING.push({ id: m.id, entry_id: e.id, date: e.date, kind: m.kind,
-                       thumb: pub(m.thumb_path || m.poster_path || m.storage_path),
-                       src: pub(m.storage_path) });
+                       thumbPath: m.thumb_path || m.poster_path || m.storage_path,
+                       thumb: null });
       }
     });
     var urls = filed.map(function (m) {
@@ -726,6 +797,12 @@ async function sbLoadAll() {
       })
     };
   });
+
+  // The queue's thumbnails are not needed for the first paint. Sign them
+  // behind it; kOpenQueue waits on this before drawing.
+  PENDING_READY = sbSign(pendingPaths).then(function () {
+    PENDING.forEach(function (p) { p.thumb = pub(p.thumbPath); });
+  }).catch(function () {});
 
   return { entries: entries, species: SP, sites: ST, catches: catches };
 }
@@ -834,7 +911,7 @@ async function sbUploadMedia(file, day) {
                       ' MB. Trim it under 50 MB and try again.');
     }
     var vk = 'video/' + takenOn + '/' + stamp + '.mp4';
-    var vr = await sb.storage.from('media').upload(vk, file, { contentType: file.type || 'video/mp4' });
+    var vr = await sb.storage.from('media').upload(vk, file, { contentType: file.type || 'video/mp4', cacheControl: '31536000' });
     if (vr.error) throw vr.error;
     return { kind: 'video', storage_path: 'media/' + vk, taken_at: takenAt, taken_on: takenOn,
              lat: exif.latitude || null, lon: exif.longitude || null, original_name: file.name };
@@ -844,9 +921,9 @@ async function sbUploadMedia(file, day) {
   var thumb = await shrink(file, 480, 0.72);
   var fk = 'full/' + takenOn + '/' + stamp + '.jpg';
   var tk = 'thumb/' + takenOn + '/' + stamp + '.jpg';
-  var a = await sb.storage.from('media').upload(fk, full.blob, { contentType: 'image/jpeg' });
+  var a = await sb.storage.from('media').upload(fk, full.blob, { contentType: 'image/jpeg', cacheControl: '31536000' });
   if (a.error) throw a.error;
-  var b = await sb.storage.from('media').upload(tk, thumb.blob, { contentType: 'image/jpeg' });
+  var b = await sb.storage.from('media').upload(tk, thumb.blob, { contentType: 'image/jpeg', cacheControl: '31536000' });
   if (b.error) throw b.error;
   return { kind: 'photo', storage_path: 'media/' + fk, thumb_path: 'media/' + tk,
            taken_at: takenAt, taken_on: takenOn,
@@ -884,7 +961,27 @@ async function sbSignIn(email, password) {
   if (r.error) throw r.error;
   return await sbWhoAmI();
 }
-async function sbSignOut() { await sb.auth.signOut(); ME = null; }
+// One field. The register works out whose password it is (who_signs_in, 0006)
+// and then signs in the ordinary way, so sessions and RLS are unchanged.
+async function sbSignInWithPassword(password) {
+  var r = await sb.rpc('who_signs_in', { pw: password });
+  if (r.error) {
+    if (/too many/i.test(r.error.message || '')) {
+      throw new Error('Too many tries. Wait a quarter of an hour, then try again.');
+    }
+    throw new Error('The register could not be reached. Try again in a moment.');
+  }
+  if (!r.data) throw new Error('That password is not in the register.');
+  var me = await sbSignIn(r.data, password);
+  if (!me) { await sbSignOut(); throw new Error('That password is not in the register.'); }
+  return me;
+}
+async function sbSignOut() {
+  try { await sb.auth.signOut(); } catch (e) {}
+  ME = null;
+  SIGNED = {};
+  try { localStorage.removeItem(SIGN_KEEP); } catch (e) {}
+}
 
 /* ---------- mentor ---------- */
 async function sbMentor(mode, payload) {
@@ -1447,7 +1544,8 @@ function readPhoto(file, cb){
   sbUploadMedia(file, day).then(function(m){
     if(!window.__pendingMedia) window.__pendingMedia = [];
     window.__pendingMedia.push(m);
-    cb(SB_URL + '/storage/v1/object/public/' + m.storage_path);
+    // The bucket is private: the preview needs a signed link like any other plate.
+    return sbSign([m.storage_path]).then(function(){ cb(pub(m.storage_path)); });
   }).catch(function(err){
     alert(err.message || 'That file could not be added.');
     cb(null);
@@ -1480,7 +1578,18 @@ document.addEventListener('keydown',function(e){
 /* ---------- init ---------- */
 (async function(){
   try{ await sbWhoAmI(); }catch(e){}
-  await load();
+  // The register is private. Nobody signed in means nothing is fetched and the
+  // door stays shut; the database refuses unsigned readers regardless.
+  if(!ME){ sbDoor('locked'); return; }
+  try{
+    await load();
+  }catch(err){
+    // A session the register no longer honours (signed out elsewhere, removed).
+    try{ await sbSignOut(); }catch(e){}
+    sbDoor('locked');
+    return;
+  }
+  sbDoor('open');
   renderLog();
   renderJournal();
   buildLB();
@@ -1524,6 +1633,33 @@ document.addEventListener('keydown',function(e){
 .msg.bot{background:#fbf8ef;border:1px solid #ddd3ba;white-space:pre-wrap}
 .msg .lbl{display:block;font-size:10px;letter-spacing:.12em;text-transform:uppercase;
   color:#7a7060;margin-bottom:4px}
+#gate{display:none}
+html.ar-locked body > *:not(#gate){display:none !important}
+html.ar-locked body{overflow:hidden}
+html.ar-locked #gate{display:flex;position:fixed;inset:0;z-index:200;overflow:auto;
+  align-items:center;justify-content:center;padding:24px 18px;
+  background:var(--paper,#E9DFC7);background-image:var(--grain);color:var(--ink,#2A2318)}
+#gate .gate-card{width:min(420px,100%);text-align:center;padding:34px 26px 30px;
+  background:var(--paper-lit,#F3EBD8);border:1px solid var(--rule,#C3B492);
+  box-shadow:0 14px 40px rgba(60,48,30,.18)}
+#gate .gate-eyebrow{margin:0 0 12px;font-size:10.5px;letter-spacing:.24em;text-transform:uppercase;
+  color:var(--pencil,#8B7C62)}
+#gate h1{margin:0 0 18px;font-family:var(--serif,Georgia,serif);font-size:30px;line-height:1.1;
+  font-weight:700;letter-spacing:-.01em;color:var(--ink,#2A2318)}
+#gate .gate-note{margin:0 0 18px;font-size:15px;line-height:1.55;color:var(--ink-soft,#4E4334)}
+#gate .gate-wait p{margin:6px 0 4px;font-style:italic;color:var(--pencil,#8B7C62)}
+html.ar-checking #gate .gate-form{display:none}
+html:not(.ar-checking) #gate .gate-wait{display:none}
+#gate .gate-row{display:flex;gap:8px}
+#gate input[type=password],#gate input[type=text]:not([hidden]){flex:1;min-width:0;font:inherit;font-size:17px;
+  padding:12px 13px;border:1px solid #b8ac90;background:#fbf8ef;border-radius:3px;color:#332d22}
+#gate input:focus-visible,#gate button:focus-visible{outline:2px solid var(--oxblood,#93341C);outline-offset:2px}
+#gate .gate-show{font:inherit;font-size:11px;letter-spacing:.09em;text-transform:uppercase;cursor:pointer;
+  min-width:62px;padding:0 10px;background:transparent;border:1px solid #b8ac90;color:#3a3226;border-radius:3px}
+#gate #kErr{min-height:20px;margin:9px 0 6px;font-size:13.5px;color:var(--oxblood,#93341C)}
+#gate .gate-go{width:100%;font:inherit;font-size:12.5px;letter-spacing:.12em;text-transform:uppercase;
+  cursor:pointer;padding:14px 16px;border-radius:3px;border:1px solid #3a3226;background:#3a3226;color:#f2ecdc}
+#gate .gate-go:disabled{opacity:.6;cursor:default}
 .qitem{display:flex;gap:10px;align-items:center;padding:7px 0;border-bottom:1px solid #e2d9c2}
 .qitem img{width:64px;height:64px;object-fit:cover;border:1px solid #c2b79c;background:#e6dec8}
 .qitem .meta{flex:1;font-size:12px;color:#5c5344}
@@ -1545,21 +1681,25 @@ document.addEventListener('keydown',function(e){
   <button id="kqueue" onclick="kOpenQueue()" style="display:none">Queue<span class="tally" id="ktally">0</span></button>
 </div>
 
-<!-- sign in -->
-<div class="kpanel" id="authPanel" onclick="if(event.target===this)kClose('authPanel')">
-  <div class="sheet">
-    <h3>Sign in to the register</h3>
-    <div class="body">
-      <p class="knote">Anyone may read the register. Signing in is for those who keep it.</p>
-      <div class="row"><input id="kEmail" type="email" placeholder="email" autocomplete="username"></div>
-      <div class="row"><input id="kPass" type="password" placeholder="password" autocomplete="current-password"></div>
-      <p id="kErr" style="color:#8d2f28;font-size:12.5px;min-height:17px;margin:2px 0 0"></p>
+<!-- the door: the whole register sits behind it -->
+<div id="gate">
+  <form class="gate-card" onsubmit="kDoSignIn();return false" autocomplete="on">
+    <p class="gate-eyebrow">Kept by Brandon &amp; Sons &middot; Territory of Idaho</p>
+    <h1>The Angler&rsquo;s Register</h1>
+    <div class="gate-wait"><p>Opening the register&hellip;</p></div>
+    <div class="gate-form">
+      <p class="gate-note">A private register, kept for the family. Give your password to open it.</p>
+      <input type="text" name="username" autocomplete="username" value="family" hidden>
+      <div class="gate-row">
+        <input id="gatePass" name="password" type="password" placeholder="your password"
+               autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false"
+               aria-label="Your password" enterkeyhint="go">
+        <button type="button" class="gate-show" id="gateShow" onclick="kShowPass()" aria-pressed="false">Show</button>
+      </div>
+      <p id="kErr" role="alert"></p>
+      <button type="submit" class="gate-go" id="gateGo">Open the register</button>
     </div>
-    <div class="foot">
-      <button class="btn" onclick="kDoSignIn()">Sign in</button>
-      <button class="btn ghost" onclick="kClose('authPanel')">Close</button>
-    </div>
-  </div>
+  </form>
 </div>
 
 <!-- mentor -->
@@ -1612,17 +1752,31 @@ document.addEventListener('DOMContentLoaded', function(){
 });
 function kClose(id){ document.getElementById(id).classList.remove('open'); }
 function kToggleAuth(){
-  if(ME){ sbSignOut().then(function(){ location.reload(); }); }
-  else kOpen('authPanel');
+  // Signing out closes the register again; the reload lands on the door.
+  sbSignOut().then(function(){ location.reload(); });
+}
+function kShowPass(){
+  var i=document.getElementById('gatePass'), b=document.getElementById('gateShow');
+  var show = i.type==='password';
+  i.type = show ? 'text' : 'password';
+  b.textContent = show ? 'Hide' : 'Show';
+  b.setAttribute('aria-pressed', show ? 'true' : 'false');
+  i.focus();
 }
 async function kDoSignIn(){
-  var e=document.getElementById('kEmail').value.trim();
-  var p=document.getElementById('kPass').value;
+  var i=document.getElementById('gatePass'), go=document.getElementById('gateGo');
   var err=document.getElementById('kErr'); err.textContent='';
+  var p=i.value;
+  if(!p){ err.textContent='Give your password first.'; i.focus(); return; }
+  go.disabled=true; go.textContent='Opening\u2026';
   try{
-    await sbSignIn(e,p);
-    kClose('authPanel'); location.reload();
-  }catch(ex){ err.textContent = ex.message || 'Those details were not accepted.'; }
+    await sbSignInWithPassword(p);
+    location.reload();
+  }catch(ex){
+    err.textContent = ex.message || 'That password is not in the register.';
+    go.disabled=false; go.textContent='Open the register';
+    i.select();
+  }
 }
 function kPaintBar(){
   var who=document.getElementById('kwho'), auth=document.getElementById('kauth');
@@ -1633,7 +1787,7 @@ function kPaintBar(){
     var q=document.getElementById('kqueue'); q.style.display='';
     document.getElementById('ktally').textContent = PENDING.length;
   } else {
-    who.textContent='reading as a visitor'; auth.textContent='Sign in';
+    who.textContent='not signed in'; auth.textContent='Sign out';
   }
 }
 
@@ -1762,7 +1916,12 @@ function kQueueDays(){
   PENDING.forEach(function(p){ (by[p.date]=by[p.date]||[]).push(p); });
   return by;
 }
-function kOpenQueue(){ QDAY=null; kRenderQueue(); kOpen('queuePanel'); }
+function kOpenQueue(){
+  QDAY=null; kOpen('queuePanel');
+  // The thumbnails need signed links; they are fetched behind the first paint.
+  document.getElementById('queueBody').innerHTML='<p class="knote">Fetching the frames\u2026</p>';
+  PENDING_READY.then(kRenderQueue);
+}
 function kRenderQueue(){
   var b=document.getElementById('queueBody'), by=kQueueDays(), days=Object.keys(by).sort();
   if(!PENDING.length){
