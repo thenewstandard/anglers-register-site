@@ -1,0 +1,1 @@
+var e=new URL(`newsreader-latin-wght-italic-Bxi8ein9.woff2`,import.meta.url).href;export{e as default};
