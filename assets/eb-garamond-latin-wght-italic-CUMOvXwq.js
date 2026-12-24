@@ -1,1 +1,0 @@
-var e=new URL(`eb-garamond-latin-wght-italic-AvGrCMCN.woff2`,import.meta.url).href;export{e as default};
