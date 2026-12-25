@@ -1,0 +1,1 @@
+import{n}from"./nearby-Bhw-2OoD.js";import{N as t}from"./index-1KnhekPg.js";var e=()=>+t().slice(5,7),r=(t,e,r,i)=>`~${e}~${t.replace(/~/g,` `)}~${n(r)},${n(i)}`,i=(n,t=e(),r=`any`,i=`both`,a=`shore`,o=``)=>`#/tackle/go/`+[n,`${t}`,r,i,a,o||`-`].map(encodeURIComponent).join(`/`);export{r as n,e as r,i as t};
